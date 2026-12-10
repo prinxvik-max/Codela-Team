@@ -2,6 +2,8 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Sign up now creates the Firebase account and signs the person in, so an
+    // account is trusted as soon as it exists (no Firebase verification email).
     function signedIn() {
       return request.auth != null;
     }
@@ -94,7 +96,7 @@ service cloud.firestore {
         && request.resource.data.uid == uid
         && request.resource.data.keys().hasOnly([
           "uid", "fullName", "displayName", "email", "gender", "dateOfBirth",
-          "username", "createdAt", "updatedAt", "photoURL", "photoPublicId",
+          "username", "createdAt", "updatedAt", "emailVerified", "photoURL", "photoPublicId",
           "photoResourceType", "photoFormat", "photoBytes", "mediaProvider",
           "media", "about", "theme", "messageNotifications", "friendNotifications",
           "groupNotifications", "onlineStatus", "readReceipts", "discoverability", "status"
@@ -104,7 +106,7 @@ service cloud.firestore {
         && request.resource.data.uid == uid
         && request.resource.data.keys().hasOnly([
           "uid", "fullName", "displayName", "email", "gender", "dateOfBirth",
-          "username", "createdAt", "updatedAt", "photoURL", "photoPublicId",
+          "username", "createdAt", "updatedAt", "emailVerified", "photoURL", "photoPublicId",
           "photoResourceType", "photoFormat", "photoBytes", "mediaProvider",
           "media", "about", "theme", "messageNotifications", "friendNotifications",
           "groupNotifications", "onlineStatus", "readReceipts", "discoverability", "status"
@@ -336,6 +338,14 @@ service cloud.firestore {
             && request.auth.uid != get(/databases/$(database)/documents/calls/$(callId)/connections/$(connectionId)).data.offererId;
           allow update, delete: if false;
         }
+      }
+
+      match /emailOtpChallenges/{uid} {
+        allow read, write: if false;
+      }
+
+      match /emailOtpLimits/{emailHash} {
+        allow read, write: if false;
       }
     }
   }

@@ -387,6 +387,12 @@ button { cursor: pointer; }
   background: var(--brown);
 }
 
+.btn-message:disabled {
+  background: #C7B7A6;
+  color: #FFFDF9;
+  cursor: default;
+}
+
 .btn-more {
   width: 36px;
   height: 36px;
@@ -750,8 +756,8 @@ button { cursor: pointer; }
       <h1>My Friends</h1>
 
       <p>
-        Stay connected with the people who matter.
-        Your friendships, all in one place.
+        Everyone with a TapChat account appears here in real time.
+        Add the people you know, then message them once they accept.
       </p>
     </section>
 
@@ -779,7 +785,7 @@ button { cursor: pointer; }
       <div class="toolbar">
 
         <div class="toolbar-title">
-          Your Connections
+          People on TapChat
           <span id="listCount">(0)</span>
         </div>
 
@@ -801,7 +807,7 @@ button { cursor: pointer; }
 
         <div class="loading">
           <i class="fa-solid fa-spinner fa-spin"></i>
-          Loading your friends...
+          Loading TapChat members...
         </div>
 
       </div>
@@ -885,24 +891,38 @@ import {
 import { auth, db } from "./tapchat-firebase.js";
 
 import {
+  addDoc,
   collection,
   doc,
   getDoc,
   onSnapshot,
   query,
   where,
-  deleteDoc
+  deleteDoc,
+  serverTimestamp,
+  setDoc
 } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-firestore.js";
+import { buildUsername } from "./tapchat-account.js";
 
 
 /* 2. PAGE VARIABLES */
 
 let currentUser = null;
+let people = [];
 let friends = [];
-let unsubscribeFriends = null;
+let friendIds = new Set();
+let outgoingPending = new Set();
+let incomingPending = new Set();
+let missingProfiles = new Map();
 let selectedFriend = null;
 let menuFriendId = null;
-let busyFriends = new Set();
+let busyPeople = new Set();
+
+let unsubscribeDirectory = null;
+let unsubscribeFriends = null;
+let unsubscribeOutgoing = null;
+let unsubscribeIncoming = null;
+let profileRepairAttempted = false;
 
 const friendContent =
   document.getElementById("friendContent");
@@ -982,6 +1002,8 @@ onAuthStateChanged(auth, async user => {
 
   currentUser = user;
   friends = [];
+  people = [];
+  friendIds = new Set();
 
   if (!user) {
 
@@ -1005,6 +1027,9 @@ onAuthStateChanged(auth, async user => {
     return;
   }
 
+  // Load the live member list first; the account name is only a label.
+  startDataListeners(user.uid);
+
   try {
 
     const profile = await getUserDetails(user.uid);
@@ -1012,16 +1037,9 @@ onAuthStateChanged(auth, async user => {
     document.getElementById("accountName").textContent =
       profile.fullName || profile.username || "My Account";
 
-    startFriendListener(user.uid);
-
   } catch (error) {
 
     console.error("Account loading error:", error);
-
-    showMessage(
-      "Unable to load your account. Please try again.",
-      "error"
-    );
 
   }
 
@@ -1032,76 +1050,100 @@ onAuthStateChanged(auth, async user => {
 
 function stopFriendListener() {
 
-  if (unsubscribeFriends) {
-    unsubscribeFriends();
-    unsubscribeFriends = null;
-  }
+  [unsubscribeDirectory, unsubscribeFriends,
+   unsubscribeOutgoing, unsubscribeIncoming]
+    .forEach(unsubscribe => {
+      if (typeof unsubscribe === "function") unsubscribe();
+    });
+
+  unsubscribeDirectory = null;
+  unsubscribeFriends = null;
+  unsubscribeOutgoing = null;
+  unsubscribeIncoming = null;
 
 }
 
 
-/* 8. REAL-TIME FRIENDSHIP LISTENER */
+/* 8. REAL-TIME MEMBER + CONNECTION LISTENERS */
 
-function startFriendListener(uid) {
+function startDataListeners(uid) {
 
-  const friendsQuery = query(
-    collection(db, "friendships"),
-    where("participants", "array-contains", uid)
-  );
+  people = [];
+  friends = [];
+  friendIds = new Set();
+  outgoingPending = new Set();
+  incomingPending = new Set();
+  missingProfiles = new Map();
+  busyPeople = new Set();
+  profileRepairAttempted = false;
 
-  unsubscribeFriends = onSnapshot(
-    friendsQuery,
+  /* Everyone with a TapChat profile document. */
 
-    async snapshot => {
+  unsubscribeDirectory = onSnapshot(
+    collection(db, "publicProfiles"),
 
-      try {
+    snapshot => {
 
-        const results = await Promise.all(
-          snapshot.docs.map(async friendshipDoc => {
+      people = snapshot.docs
+        .map(item => ({ ...item.data(), uid: item.id }))
+        .filter(person => person.uid && person.uid !== uid);
 
-            const friendship = friendshipDoc.data();
+      /* An older account may be missing its shared profile document.
+         Write it once so other members can see this person too. */
 
-            const participants = friendship.participants || [];
+      if (
+        !profileRepairAttempted &&
+        !snapshot.docs.some(item => item.id === uid)
+      ) {
+        profileRepairAttempted = true;
 
-            const friendId = participants.find(
-              participant => participant !== uid
-            );
-
-            if (!friendId) return null;
-
-            const person = await getUserDetails(friendId);
-
-            return {
-              id: friendshipDoc.id,
-              friendId,
-              ...friendship,
-              person
-            };
-
-          })
+        ensurePublicProfile(uid).catch(error =>
+          console.error("Public profile repair error:", error)
         );
-
-        friends = results.filter(Boolean);
-
-        updateCount();
-        renderFriends();
-
-      } catch (error) {
-
-        console.error("Friends loading error:", error);
-
-        showMessage(
-          "Unable to load your friends. Check your Firebase connection.",
-          "error"
-        );
-
       }
+
+      buildList();
 
     },
 
     error => {
 
-      console.error("Firestore listener error:", error);
+      console.error("Directory listener error:", error);
+
+      showMessage(
+        "Unable to load TapChat members. Check your Firebase connection and rules.",
+        "error"
+      );
+
+    }
+
+  );
+
+  /* Accepted friendships. */
+
+  unsubscribeFriends = onSnapshot(
+    query(
+      collection(db, "friendships"),
+      where("participants", "array-contains", uid)
+    ),
+
+    snapshot => {
+
+      friendIds = new Set();
+
+      snapshot.docs.forEach(item => {
+        (item.data().participants || []).forEach(participant => {
+          if (participant !== uid) friendIds.add(participant);
+        });
+      });
+
+      buildList();
+
+    },
+
+    error => {
+
+      console.error("Friendship listener error:", error);
 
       showMessage(
         "Unable to access your friends. Check Firestore security rules.",
@@ -1112,6 +1154,212 @@ function startFriendListener(uid) {
 
   );
 
+  /* Pending requests, sent and received. */
+
+  unsubscribeOutgoing = onSnapshot(
+    pendingRequestsQuery("senderId", uid),
+
+    snapshot => {
+      outgoingPending = collectRequestIds(snapshot, "receiverId");
+      buildList();
+    },
+
+    error => {
+      console.error("Sent request listener error:", error);
+      showMessage("Unable to load sent requests. Check Firestore rules.", "error");
+    }
+
+  );
+
+  unsubscribeIncoming = onSnapshot(
+    pendingRequestsQuery("receiverId", uid),
+
+    snapshot => {
+      incomingPending = collectRequestIds(snapshot, "senderId");
+      buildList();
+    },
+
+    error => {
+      console.error("Received request listener error:", error);
+      showMessage("Unable to load received requests. Check Firestore rules.", "error");
+    }
+
+  );
+
+}
+
+async function ensurePublicProfile(uid) {
+
+  const user = auth.currentUser;
+
+  if (!user || user.uid !== uid) return;
+
+  let profile = {};
+
+  try {
+    const snapshot = await getDoc(doc(db, "users", uid));
+    if (snapshot.exists()) profile = snapshot.data();
+  } catch (error) {
+    console.error("Own profile read error:", error);
+  }
+
+  const fullName = profile.fullName || profile.displayName || user.displayName || "";
+  const email = profile.email || user.email || "";
+
+  await setDoc(
+    doc(db, "publicProfiles", uid),
+    {
+      uid,
+      fullName,
+      displayName: fullName,
+      username: profile.username || buildUsername(fullName, email),
+      updatedAt: serverTimestamp()
+    },
+    { merge: true }
+  );
+
+}
+
+function pendingRequestsQuery(field, uid) {
+
+  return query(
+    collection(db, "friendRequests"),
+    where(field, "==", uid),
+    where("status", "==", "pending")
+  );
+
+}
+
+function collectRequestIds(snapshot, field) {
+
+  const ids = new Set();
+
+  snapshot.docs.forEach(item => {
+    const value = item.data()[field];
+    if (value) ids.add(value);
+  });
+
+  return ids;
+
+}
+
+function personState(uid) {
+
+  if (friendIds.has(uid)) return "friends";
+  if (outgoingPending.has(uid)) return "outgoing";
+  if (incomingPending.has(uid)) return "incoming";
+  return "none";
+
+}
+
+/* Rebuilds the single list of everyone on TapChat, with each person's status. */
+
+function buildList() {
+
+  const rows = people.map(person => ({
+    friendId: person.uid,
+    person,
+    state: personState(person.uid)
+  }));
+
+  /* A friend whose public profile has not arrived yet still belongs here. */
+
+  friendIds.forEach(uid => {
+
+    if (people.some(person => person.uid === uid)) return;
+
+    if (!missingProfiles.has(uid)) {
+
+      missingProfiles.set(uid, {
+        uid,
+        fullName: "TapChat member",
+        username: "",
+        photoURL: ""
+      });
+
+      getUserDetails(uid)
+        .then(person => {
+          missingProfiles.set(uid, person);
+          buildList();
+        })
+        .catch(error => console.error("Friend profile error:", error));
+
+    }
+
+    rows.push({
+      friendId: uid,
+      person: missingProfiles.get(uid),
+      state: "friends"
+    });
+
+  });
+
+  friends = rows;
+
+  updateCount();
+  renderFriends();
+
+}
+
+/* Sends a real friend request that friend-requests.html can accept. */
+
+async function sendFriendRequest(uid) {
+
+  if (!currentUser || !uid || uid === currentUser.uid) return;
+
+  if (busyPeople.has(uid)) return;
+
+  if (friendIds.has(uid)) {
+    showMessage("You are already friends.");
+    return;
+  }
+
+  if (outgoingPending.has(uid)) {
+    showMessage("Your friend request is already pending.");
+    return;
+  }
+
+  if (incomingPending.has(uid)) {
+    showMessage("They already sent you a request. Open Requests to accept it.");
+    return;
+  }
+
+  busyPeople.add(uid);
+  renderFriends();
+
+  try {
+
+    await addDoc(collection(db, "friendRequests"), {
+      senderId: currentUser.uid,
+      receiverId: uid,
+      status: "pending",
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+
+    outgoingPending.add(uid);
+    buildList();
+
+    showMessage("Friend request sent.");
+
+  } catch (error) {
+
+    console.error("Friend request error:", error);
+
+    showMessage(
+      error && error.code === "permission-denied"
+        ? "Firebase blocked the request. Publish the Firestore rules and try again."
+        : "Could not send the friend request. Please try again.",
+      "error"
+    );
+
+  } finally {
+
+    busyPeople.delete(uid);
+    renderFriends();
+
+  }
+
 }
 
 
@@ -1120,7 +1368,7 @@ function startFriendListener(uid) {
 function updateCount() {
 
   document.getElementById("friendCount").textContent =
-    friends.length;
+    friendIds.size;
 
   document.getElementById("listCount").textContent =
     `(${friends.length})`;
@@ -1166,14 +1414,14 @@ function renderFriends() {
         </div>
          <h3>${
           search
-            ? "No friends found"
-            : "Your circle starts here"
+            ? "No members found"
+            : "No members yet"
         }</h3>
 
         <p>${
           search
             ? "Try another name or username."
-            : "You haven't added any friends yet. Discover people and start building your circle."
+            : "No other TapChat accounts have been created yet. Invite someone to join so you can connect."
         }</p>
 
         ${
@@ -1201,21 +1449,108 @@ function createFriendHTML(friend) {
 
   const person = friend.person || {};
 
-  const name = person.fullName || "Unknown User";
+  const name = person.fullName || person.username || "TapChat member";
 
   const username = person.username
-    ? "@" + person.username.replace(/^@/, "")
-    : "TapChat friend";
+    ? "@" + String(person.username).replace(/^@/, "")
+    : "";
 
   const avatar = person.photoURL
     ? `<img src="${escapeHTML(person.photoURL)}" alt="">`
     : escapeHTML(getInitials(name));
 
-  const busy = busyFriends.has(friend.id);
+  const busy = busyPeople.has(friend.friendId);
+  const state = friend.state || "none";
+  const uid = escapeHTML(friend.friendId);
+
+  let note = "TapChat member";
+  let actions = "";
+
+  if (state === "friends") {
+
+    note = "Your TapChat friend";
+
+    actions = `
+      <button
+        class="btn btn-message"
+        data-action="message"
+        data-friend="${uid}"
+        ${busy ? "disabled" : ""}
+      >
+        <i class="fa-regular fa-comments"></i>
+        Message
+      </button>
+
+      <div class="menu-wrap">
+
+        <button
+          class="btn btn-more"
+          data-action="menu"
+          data-id="${uid}"
+          aria-label="Friend options"
+          aria-expanded="${menuFriendId === friend.friendId}"
+        >
+          <i class="fa-solid fa-ellipsis-vertical"></i>
+        </button>
+
+        <div class="friend-menu ${
+          menuFriendId === friend.friendId ? "show" : ""
+        }">
+
+          <button
+            class="btn btn-remove"
+            data-action="remove"
+            data-id="${uid}"
+            ${busy ? "disabled" : ""}
+          >
+            <i class="fa-solid fa-user-minus"></i>
+            Remove Friend
+          </button>
+
+        </div>
+
+      </div>
+    `;
+
+  } else if (state === "outgoing") {
+
+    note = "Friend request pending";
+
+    actions = `
+      <button class="btn btn-message" disabled>
+        Request sent
+      </button>
+    `;
+
+  } else if (state === "incoming") {
+
+    note = "They sent you a friend request";
+
+    actions = `
+      <a class="btn btn-message" href="friend-requests.html">
+        Respond
+      </a>
+    `;
+
+  } else {
+
+    actions = `
+      <button
+        class="btn btn-message"
+        data-action="add"
+        data-id="${uid}"
+        ${busy ? "disabled" : ""}
+      >
+        <i class="fa-solid fa-user-plus"></i>
+        ${busy ? "Sending..." : "Add friend"}
+      </button>
+    `;
+
+  }
 
   return `
 
-    <article class="friend-item" data-friend="${escapeHTML(friend.id)}">
+    <article class="friend-item" data-friend="${uid}">
 
       <div class="avatar">
         ${avatar}
@@ -1227,51 +1562,12 @@ function createFriendHTML(friend) {
 
         <span>${escapeHTML(username)}</span>
 
-        <small>Your TapChat friend</small>
+        <small>${escapeHTML(note)}</small>
 
       </div>
 
       <div class="actions">
-
-        <button
-          class="btn btn-message"
-          data-action="message"
-          data-friend="${escapeHTML(friend.friendId)}"
-          ${busy ? "disabled" : ""}
-        >
-          <i class="fa-regular fa-comments"></i>
-          Message
-        </button>
-         <div class="menu-wrap">
-
-          <button
-            class="btn btn-more"
-            data-action="menu"
-            data-id="${escapeHTML(friend.id)}"
-            aria-label="Friend options"
-            aria-expanded="${menuFriendId === friend.id}"
-          >
-            <i class="fa-solid fa-ellipsis-vertical"></i>
-          </button>
-
-          <div class="friend-menu ${
-            menuFriendId === friend.id ? "show" : ""
-          }">
-
-            <button
-              class="btn btn-remove"
-              data-action="remove"
-              data-id="${escapeHTML(friend.id)}"
-              ${busy ? "disabled" : ""}
-            >
-              <i class="fa-solid fa-user-minus"></i>
-              Remove Friend
-            </button>
-
-          </div>
-
-        </div>
-
+        ${actions}
       </div>
 
     </article>
@@ -1302,12 +1598,19 @@ friendContent.addEventListener("click", event => {
     return;
   }
 
+  if (action === "add") {
+
+    sendFriendRequest(button.dataset.id);
+
+    return;
+  }
+
   if (action === "remove") {
 
     const id = button.dataset.id;
 
     selectedFriend = friends.find(
-      friend => friend.id === id
+      friend => friend.friendId === id
     );
 
     if (!selectedFriend) return;
@@ -1384,9 +1687,9 @@ document.getElementById("confirmRemove")
 
   const friendship = selectedFriend;
 
-  if (busyFriends.has(friendship.id)) return;
+  if (busyPeople.has(friendship.friendId)) return;
 
-  busyFriends.add(friendship.id);
+  busyPeople.add(friendship.friendId);
 
   const confirmButton =
     document.getElementById("confirmRemove");
@@ -1404,7 +1707,11 @@ document.getElementById("confirmRemove")
     */
 
     await deleteDoc(
-      doc(db, "friendships", friendship.id)
+      doc(
+        db,
+        "friendships",
+        getFriendshipId(currentUser.uid, friendship.friendId)
+      )
     );
 
     selectedFriend = null;
@@ -1425,7 +1732,7 @@ document.getElementById("confirmRemove")
 
   } finally {
 
-    busyFriends.delete(friendship.id);
+    busyPeople.delete(friendship.friendId);
 
     confirmButton.disabled = false;
     confirmButton.textContent = "Remove";

@@ -129,7 +129,7 @@
                   type="password"
                   placeholder="Password"
                   autocomplete="new-password"
-                  minlength="6"
+                  minlength="8"
                   required
                 />
                 <button
@@ -158,7 +158,7 @@
                   type="password"
                   placeholder="Repeat password"
                   autocomplete="new-password"
-                  minlength="6"
+                  minlength="8"
                   required
                 />
                 <button
@@ -185,9 +185,9 @@
     </main>
 
     <script type="module">
-      import { createUserWithEmailAndPassword, updateProfile } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-auth.js";
-      import { doc, serverTimestamp, writeBatch } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-firestore.js";
-      import { auth, db } from "./tapchat-firebase.js";
+      import { queueAuthSuccessAlert } from "./tapchat-auth-feedback.js";
+      import { setPendingEmail, signupAccount } from "./tapchat-otp-api.js";
+      import { createChatAccount, deleteChatAccount } from "./tapchat-account.js";
 
       const form = document.getElementById("signupform");
       const message = document.getElementById("message");
@@ -198,6 +198,7 @@
       const birthYear = document.getElementById("birth-year");
       const submitButton = form.querySelector('button[type="submit"]');
       const currentYear = new Date().getFullYear();
+      let isSubmitting = false;
 
       for (let year = currentYear; year >= 1900; year -= 1) {
         birthYear.add(new Option(year, year));
@@ -225,6 +226,23 @@
       birthYear.addEventListener("change", updateBirthDays);
       updateBirthDays();
 
+      function showMessage(text, isError) {
+        message.classList.toggle("error", Boolean(isError));
+        message.textContent = text;
+      }
+
+      function setBusy(isBusy) {
+        isSubmitting = isBusy;
+        submitButton.disabled = isBusy;
+        if (isBusy) {
+          submitButton.dataset.loading = "true";
+          submitButton.setAttribute("aria-busy", "true");
+        } else {
+          delete submitButton.dataset.loading;
+          submitButton.removeAttribute("aria-busy");
+        }
+      }
+
       document.querySelectorAll("[data-password-target]").forEach((button) => {
         button.addEventListener("click", () => {
           const input = document.getElementById(button.dataset.passwordTarget);
@@ -240,6 +258,7 @@
 
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
+        if (isSubmitting) return;
 
         if (!form.reportValidity()) {
           message.classList.add("error");
@@ -262,6 +281,13 @@
           return;
         }
 
+        if (passwordInput.value.length < 8) {
+          message.classList.add("error");
+          message.textContent = "Choose a password with at least 8 characters.";
+          passwordInput.focus();
+          return;
+        }
+
         if (passwordInput.value !== confirmPasswordInput.value) {
           message.classList.add("error");
           message.textContent = "Your passwords do not match.";
@@ -278,59 +304,55 @@
           String(birthDay.value).padStart(2, "0")
         ].join("-");
 
-        submitButton.disabled = true;
-        message.classList.remove("error");
-        message.textContent = "Creating your account...";
-        let accountCreated = false;
-
+        setBusy(true);
+        showMessage("Creating your account...");
+        let chatAccount;
         try {
-          const credential = await createUserWithEmailAndPassword(auth, email, passwordInput.value);
-          accountCreated = true;
-          await updateProfile(credential.user, { displayName: fullName });
-          const userProfile = {
-            uid: credential.user.uid,
+          // Firebase is what the chat pages sign in with, so its account is made
+          // first: the Sheet copy can then never hold a password Firebase lacks.
+          // This is a single network round trip, so it returns almost instantly.
+          chatAccount = await createChatAccount({ email, password: passwordInput.value });
+        } catch (error) {
+          console.error("TapChat could not create the Firebase account:", error);
+          setBusy(false);
+          showMessage(error.message || "We couldn't create your account. Please try again.", true);
+          return;
+        }
+
+        showMessage("Sending your verification code...");
+        try {
+          await signupAccount({
             fullName,
-            displayName: fullName,
-            email,
             gender,
             dateOfBirth: birthDate,
-            username: fullName.toLowerCase().replace(/[^a-z0-9]+/g, "").slice(0, 30),
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-          };
-          const batch = writeBatch(db);
-          batch.set(doc(db, "users", credential.user.uid), userProfile);
-          batch.set(doc(db, "publicProfiles", credential.user.uid), {
-            uid: credential.user.uid,
-            fullName,
-            displayName: fullName,
-            username: userProfile.username,
-            about: "",
-            photoURL: credential.user.photoURL || "",
-            updatedAt: serverTimestamp()
+            email,
+            password: passwordInput.value
           });
-          await batch.commit();
-          window.location.assign("settings.html");
         } catch (error) {
           console.error("TapChat signup failed:", error);
-          message.classList.add("error");
-          if (accountCreated) {
-            message.textContent = "Your account was created, but we couldn't save your profile. Continue to settings to finish setup.";
-            submitButton.type = "button";
-            submitButton.textContent = "Continue to settings →";
-            submitButton.disabled = false;
-            submitButton.addEventListener("click", () => {
-              window.location.assign("settings.html");
-            }, { once: true });
-          } else {
-            message.textContent = error.code === "auth/email-already-in-use"
-              ? "An account already exists for this email. Please sign in instead."
-              : error.code === "auth/weak-password"
-                ? "Choose a password with at least 6 characters."
-                : error.message || "Account creation failed. Please try again.";
-            submitButton.disabled = false;
+          // A slow or dropped reply does not mean the request failed: the code
+          // may already be in the inbox. Open the code screen anyway so the
+          // person can enter what they received.
+          if (error.code === "unavailable" || error.code === "timeout") {
+            setPendingEmail(email);
+            window.location.assign(`verify-email.html?email=${encodeURIComponent(email)}`);
+            return;
           }
+          // Without the Sheet account the code can never be verified, so undo the
+          // chat account this attempt made instead of leaving a half-signup.
+          if (chatAccount.created) await deleteChatAccount();
+          setBusy(false);
+          showMessage(error.message || "We couldn't create your account. Please try again.", true);
+          return;
         }
+
+        // The code was just emailed, so go straight to entering it. The Firestore
+        // profile is written by verify-email.html (and repaired by chats.html if
+        // missing), so it must never delay this navigation.
+        const alertQueued = queueAuthSuccessAlert("signup");
+        const params = new URLSearchParams({ email });
+        if (!alertQueued) params.set("authSuccess", "signup");
+        window.location.assign(`verify-email.html?${params.toString()}`);
       });
     </script>
   </body>

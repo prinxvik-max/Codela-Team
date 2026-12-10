@@ -1,0 +1,25 @@
+node_modules/
+**/node_modules/
+
+# Local credentials and private keys
+.env
+.env.*
+!.env.example
+functions/.env*
+functions/.runtimeconfig.json
+*.pem
+*.key
+*service-account*.json
+*-firebase-adminsdk-*.json
+tapchat-d77e7-cdc8e88424ce.json
+
+# Local and generated files
+.firebase/
+dist/
+build/
+coverage/
+*.log
+*.tmp
+*.temp
+*.swp
+.cache/

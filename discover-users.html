@@ -589,12 +589,11 @@ h1 {
       <div class="empty-state">
         <div class="empty-icon">⌕</div>
 
-        <h3>Users will appear here</h3>
+        <h3>Loading people…</h3>
 
         <p>
-          This page is ready for your Firebase user directory.
-          When connected, registered users will appear here
-          automatically, except your own account.
+          Looking up the other members of TapChat.
+          Your own account is never shown here.
         </p>
       </div>
 
@@ -602,7 +601,7 @@ h1 {
 
     <div class="notice">
       Your own account will not appear in this list.
-      Only real registered TapChat accounts should be displayed here.
+      Only real registered TapChat accounts are shown here.
       This page contains no sample or fake users.
     </div>
 
@@ -612,28 +611,37 @@ h1 {
 
 <div class="toast" id="toast"></div>
 
-<script>
+<script type="module">
 
 /*
-  IMPORTANT:
+=====================================================
+TAPCHAT DISCOVER - FIREBASE INTEGRATION
+=====================================================
 
-  Firebase is NOT connected yet.
+Reads the signed-in member's directory from Firestore:
 
-  After your team confirms the Firestore structure,
-  load the registered users and their friend-request
-  statuses from Firebase.
+  publicProfiles/{uid}       everyone's public profile
+  friendRequests/{requestId} pending outgoing / incoming requests
+  friendships/{friendshipId} accepted connections
 
-  Then call:
-
-  TapChatDiscover.renderUsers(
-    userRecords,
-    signedInUser.uid,
-    requestStates
-  );
-
-  Expected user fields:
-  uid, fullName, username, photoURL (optional).
+Firestore rules let any signed-in member read
+publicProfiles and their own friend requests.
 */
+
+import {
+  onAuthStateChanged
+} from "https://www.gstatic.com/firebasejs/12.4.0/firebase-auth.js";
+import { auth, db } from "./tapchat-firebase.js";
+import {
+  addDoc,
+  collection,
+  doc,
+  getDoc,
+  onSnapshot,
+  query,
+  where,
+  serverTimestamp
+} from "https://www.gstatic.com/firebasejs/12.4.0/firebase-firestore.js";
 
 const peopleList = document.getElementById("peopleList");
 const searchInput = document.getElementById("userSearch");
@@ -719,7 +727,7 @@ function renderUsers(records, currentUserUid, states = {}) {
           ${
             query
               ? "Try another name or username."
-              : "Registered TapChat users will appear here when the Firebase directory is connected."
+              : "No other TapChat accounts were found yet. Invite someone to sign up so you can connect."
           }
         </p>
       </div>
@@ -807,15 +815,63 @@ function renderUsers(records, currentUserUid, states = {}) {
 
 async function sendFriendRequest(targetUid) {
 
-  /*
-    Firebase friend-request operation will be added here
-    after the team agrees on the Firestore schema.
+  if (!currentUid) {
+    showToast("Sign in to send friend requests.");
+    return;
+  }
 
-    Do not mark the request as sent until Firebase confirms
-    that the request was successfully saved.
-  */
+  if (!targetUid || targetUid === currentUid) return;
 
-  showToast("Friend requests will work after Firebase is connected.");
+  if (busyTargets.has(targetUid)) return;
+
+  if (friendIds.has(targetUid)) {
+    showToast("You are already friends.");
+    return;
+  }
+
+  if (outgoingPending.has(targetUid)) {
+    showToast("Your friend request is already pending.");
+    return;
+  }
+
+  if (incomingPending.has(targetUid)) {
+    showToast("They already sent you a request. Accept it in Friend Requests.");
+    return;
+  }
+
+  busyTargets.add(targetUid);
+
+  try {
+
+    // Mirrors the friendRequests schema used by friend-requests.html.
+    await addDoc(collection(db, "friendRequests"), {
+      senderId: currentUid,
+      receiverId: targetUid,
+      status: "pending",
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+
+    outgoingPending.add(targetUid);
+    applyRequestStates();
+
+    showToast("Friend request sent.");
+
+  } catch (error) {
+
+    console.error("Friend request error:", error);
+
+    showToast(
+      error && error.code === "permission-denied"
+        ? "Firebase blocked the request. Publish the Firestore rules and try again."
+        : "Could not send the friend request. Please try again."
+    );
+
+  } finally {
+
+    busyTargets.delete(targetUid);
+
+  }
 
 }
 
@@ -834,6 +890,250 @@ document.getElementById("clearSearch").addEventListener("click", () => {
   searchInput.focus();
 
 });
+
+// FIREBASE DATA WIRING
+
+let currentUid = null;
+let directoryUsers = [];
+let outgoingPending = new Set();
+let incomingPending = new Set();
+let friendIds = new Set();
+let busyTargets = new Set();
+
+let unsubscribeDirectory = null;
+let unsubscribeOutgoing = null;
+let unsubscribeIncoming = null;
+let unsubscribeFriends = null;
+
+function stopListeners() {
+
+  if (unsubscribeDirectory) unsubscribeDirectory();
+  if (unsubscribeOutgoing) unsubscribeOutgoing();
+  if (unsubscribeIncoming) unsubscribeIncoming();
+  if (unsubscribeFriends) unsubscribeFriends();
+
+  unsubscribeDirectory = null;
+  unsubscribeOutgoing = null;
+  unsubscribeIncoming = null;
+  unsubscribeFriends = null;
+
+}
+
+function applyRequestStates() {
+
+  const states = {};
+
+  directoryUsers.forEach(user => {
+
+    if (friendIds.has(user.uid)) {
+      states[user.uid] = "friends";
+    } else if (outgoingPending.has(user.uid)) {
+      states[user.uid] = "outgoing-pending";
+    } else if (incomingPending.has(user.uid)) {
+      states[user.uid] = "incoming-pending";
+    }
+
+  });
+
+  requestStates = states;
+
+  renderUsers(directoryUsers, currentUid, states);
+
+}
+
+function startDirectoryListener() {
+
+  unsubscribeDirectory = onSnapshot(
+    collection(db, "publicProfiles"),
+
+    snapshot => {
+
+      directoryUsers = snapshot.docs
+        .map(item => ({ ...item.data(), uid: item.id }))
+        .filter(user => user.uid)
+        .sort((a, b) =>
+          String(a.fullName || a.username || "")
+            .localeCompare(String(b.fullName || b.username || ""))
+        );
+
+      applyRequestStates();
+
+    },
+
+    error => {
+
+      console.error("Directory listener error:", error);
+
+      resultCount.textContent = "Could not load people";
+
+      showToast(
+        "Unable to load people. Check your Firebase connection and rules."
+      );
+
+    }
+
+  );
+
+}
+
+function startFriendRequestListener(kind, field, targetSet) {
+
+  const requestsQuery = query(
+    collection(db, "friendRequests"),
+    where(field, "==", currentUid),
+    where("status", "==", "pending")
+  );
+
+  return onSnapshot(
+    requestsQuery,
+
+    snapshot => {
+
+      targetSet.clear();
+
+      snapshot.docs.forEach(item => {
+        const request = item.data();
+        const other = kind === "outgoing"
+          ? request.receiverId
+          : request.senderId;
+
+        if (other) targetSet.add(other);
+      });
+
+      applyRequestStates();
+
+    },
+
+    error => {
+
+      console.error(kind + " request listener error:", error);
+
+      showToast("Unable to load your friend requests. Check Firestore rules.");
+
+    }
+
+  );
+
+}
+
+function startFriendshipListener(uid) {
+
+  const friendshipsQuery = query(
+    collection(db, "friendships"),
+    where("participants", "array-contains", uid)
+  );
+
+  unsubscribeFriends = onSnapshot(
+    friendshipsQuery,
+
+    snapshot => {
+
+      friendIds = new Set();
+
+      snapshot.docs.forEach(item => {
+        (item.data().participants || []).forEach(participant => {
+          if (participant !== uid) friendIds.add(participant);
+        });
+      });
+
+      applyRequestStates();
+
+    },
+
+    error => {
+
+      console.error("Friendship listener error:", error);
+
+      showToast("Unable to load your friends. Check Firestore rules.");
+
+    }
+
+  );
+
+}
+
+function startDataListeners(uid) {
+
+  startDirectoryListener();
+
+  unsubscribeOutgoing = startFriendRequestListener(
+    "outgoing",
+    "senderId",
+    outgoingPending
+  );
+
+  unsubscribeIncoming = startFriendRequestListener(
+    "incoming",
+    "receiverId",
+    incomingPending
+  );
+
+  startFriendshipListener(uid);
+
+}
+
+onAuthStateChanged(auth, async user => {
+
+  stopListeners();
+
+  directoryUsers = [];
+  outgoingPending = new Set();
+  incomingPending = new Set();
+  friendIds = new Set();
+  busyTargets = new Set();
+  requestStates = {};
+
+  currentUid = user ? user.uid : null;
+  signedInUid = currentUid;
+
+  if (!user) {
+
+    users = [];
+
+    resultCount.textContent = "Sign in to see people";
+
+    peopleList.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-icon">⌕</div>
+
+        <h3>Sign in to discover people</h3>
+
+        <p>
+          Please sign in to TapChat to see the other
+          members you can connect with.
+        </p>
+      </div>
+    `;
+
+    return;
+  }
+
+  // Start the directory first so a slow profile read never blocks the list.
+  startDataListeners(user.uid);
+
+  try {
+
+    const myProfile = await getDoc(doc(db, "users", user.uid));
+    const profile = myProfile.exists() ? myProfile.data() : {};
+
+    window.TapChatDiscover?.setCurrentUser({
+      fullName: profile.fullName,
+      username: profile.username,
+      displayName: user.displayName
+    });
+
+  } catch (error) {
+
+    console.error("Account loading error:", error);
+
+    window.TapChatDiscover?.setCurrentUser(user);
+
+  }
+
+});
+
+window.addEventListener("beforeunload", stopListeners);
+
 
 // FIREBASE INTEGRATION INTERFACE
 window.TapChatDiscover = {

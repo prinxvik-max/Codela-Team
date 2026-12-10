@@ -1,0 +1,26 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Audit Firebase OTP status",
+			"type": "shell",
+			"command": "node",
+			"args": [
+				"-e",
+				"const cp=require('node:child_process'); const fs=require('node:fs'); console.log('GIT STATUS'); for (const args of [['status','--short'],['diff','--stat'],['diff','--','functions/index.js','EMAIL_OTP_SETUP.md']]) { const r=cp.spawnSync('git',args,{encoding:'utf8'}); console.log(r.stdout||r.stderr||'(clean)'); } console.log('FIREBASE CLI'); const f=cp.spawnSync('firebase',['functions:list','--project','tapchat-d77e7','--json'],{encoding:'utf8',timeout:30000}); console.log(f.error?f.error.message:(f.status===0?f.stdout.slice(0,6000):'unavailable/failed (exit '+f.status+'): '+(f.stderr||f.stdout||'no output').slice(0,1200))); const src=fs.readFileSync('tapchat-firebase.js','utf8'); const key=src.match(/apiKey:\\s*\"([^\"]+)/)?.[1]; (async()=>{try{const r=await fetch('https://us-central1-tapchat-d77e7.cloudfunctions.net/sendVerificationOtp',{method:'OPTIONS',headers:{Origin:'http://127.0.0.1:5500','Access-Control-Request-Method':'POST','Access-Control-Request-Headers':'authorization,content-type'}}); console.log('DEPLOYED PREFLIGHT',r.status,JSON.stringify(Object.fromEntries(['access-control-allow-origin','access-control-allow-methods','access-control-allow-headers','server','content-type'].map(k=>[k,r.headers.get(k)]))));}catch(e){console.log('PREFLIGHT PROBE ERROR',e.message)} if(key){try{const r=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:createAuthUri?key='+encodeURIComponent(key),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({identifier:'audit@example.invalid',continueUri:'https://tapchat-d77e7.web.app'})});const j=await r.json();console.log('AUTH API REACHABILITY',r.status,JSON.stringify({error:j.error&&j.error.message,registered:j.registered,signinMethods:j.signinMethods}));}catch(e){console.log('AUTH API PROBE ERROR',e.message)}}})()"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "Check Node runtime",
+			"type": "shell",
+			"command": "node",
+			"args": [
+				"--version"
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		}
+	]
+}

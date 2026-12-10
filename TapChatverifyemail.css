@@ -1,0 +1,55 @@
+.otp-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 58px;
+  margin-top: 8px;
+  border: 1px solid var(--border, #ded7d1);
+  border-radius: 14px;
+  background: #ffffff;
+  color: var(--text, #30271f);
+  font-size: 25px;
+  font-weight: 700;
+  letter-spacing: 0.38em;
+  text-align: center;
+}
+
+.otp-input:focus {
+  outline: 2px solid var(--brand, #805b3d);
+  outline-offset: 2px;
+}
+
+.otp-countdown {
+  margin: 16px 0 4px;
+  color: var(--muted, #756b63);
+  font-size: 13px;
+  text-align: center;
+}
+
+.otp-countdown strong {
+  color: var(--brand, #805b3d);
+  font-variant-numeric: tabular-nums;
+}
+
+.otp-resend {
+  display: block;
+  min-height: 44px;
+  margin: 8px auto 0;
+  padding: 8px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--brand, #805b3d);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.otp-resend:disabled {
+  color: var(--muted, #756b63);
+  cursor: not-allowed;
+  opacity: 0.7;
+}
+
+.message.error {
+  color: var(--error, #b42318);
+}

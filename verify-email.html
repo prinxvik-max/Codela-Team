@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="Log.png" />
+    <title>Verify your email - Tap Chat</title>
+    <link rel="stylesheet" href="./TapChatloginpage.css" />
+    <link rel="stylesheet" href="./TapChatverifyemail.css" />
+  </head>
+  <body>
+    <main class="loginContainer">
+      <section class="welcome-section">
+        <div class="welcome-content">
+          <span class="brand-badge">TapChat</span>
+          <h1>One last step</h1>
+          <h3>Verify your email</h3>
+          <p>Enter the six-digit code we sent to <strong id="emailAddress">your email address</strong>.</p>
+        </div>
+        <div class="circle circle-one"></div>
+        <div class="circle circle-two"></div>
+        <div class="circle circle-three"></div>
+      </section>
+
+      <section class="signin-section">
+        <div class="signin-content">
+          <p class="eyebrow">Email verification</p>
+          <h2>Check your inbox</h2>
+          <p class="description">Your code is valid for ten minutes.</p>
+
+          <form id="otpForm" novalidate>
+            <label for="otpCode">Six-digit verification code</label>
+            <input
+              class="otp-input"
+              id="otpCode"
+              name="otp"
+              type="text"
+              inputmode="numeric"
+              autocomplete="one-time-code"
+              pattern="[0-9]{6}"
+              maxlength="6"
+              aria-label="Six-digit verification code"
+              required
+            />
+            <button type="submit" class="login-button" id="verifyButton">Verify email →</button>
+            <p id="message" class="message" aria-live="polite"></p>
+          </form>
+
+          <p class="otp-countdown">Code expires in <strong id="expiryCountdown">05:00</strong></p>
+          <button type="button" class="otp-resend" id="resendButton" disabled>Resend OTP</button>
+          <div class="signup">
+            <a href="./TapChatloginpage.html">Back to sign in</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module">
+      import { queueAuthSuccessAlert } from "./tapchat-auth-feedback.js";
+      import { pendingEmail, resendSignupOtp, setPendingEmail, verifySignupOtp } from "./tapchat-otp-api.js";
+      import { auth } from "./tapchat-firebase.js";
+      import { saveChatProfile } from "./tapchat-account.js";
+
+      const emailAddress = document.getElementById("emailAddress");
+      const expiryCountdown = document.getElementById("expiryCountdown");
+      const form = document.getElementById("otpForm");
+      const message = document.getElementById("message");
+      const otpInput = document.getElementById("otpCode");
+      const resendButton = document.getElementById("resendButton");
+      const verifyButton = document.getElementById("verifyButton");
+      const nextPage = new URLSearchParams(window.location.search).get("next") === "settings.html"
+        ? "settings.html"
+        : "chats.html";
+      // The signup page passes the address along so this page still works when
+      // local storage was cleared or the tab was reopened elsewhere.
+      const requestedEmail = new URLSearchParams(window.location.search).get("email");
+      let email = requestedEmail
+        ? requestedEmail.trim().toLowerCase()
+        : pendingEmail();
+      if (email) setPendingEmail(email);
+      let verifying = false;
+      let sending = false;
+      let expiresAt = 0;
+      let resendAt = 0;
+      let expirationShown = false;
+      let countdownInterval = null;
+
+      function formatSeconds(seconds) {
+        const minutes = Math.floor(seconds / 60);
+        const remainder = seconds % 60;
+        return `${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`;
+      }
+
+      function maskEmail(email) {
+        if (!email || !email.includes("@")) return "your email address";
+        const [name, domain] = email.split("@");
+        return `${name.slice(0, 1)}${"*".repeat(Math.max(2, Math.min(name.length - 1, 6)))}@${domain}`;
+      }
+
+      function showMessage(text, isError = false) {
+        message.textContent = text;
+        message.classList.toggle("error", isError);
+      }
+
+      function redirectToChats() {
+        const alertQueued = queueAuthSuccessAlert("verified");
+        window.location.replace(alertQueued ? nextPage : `${nextPage}?authSuccess=verified`);
+      }
+
+      // Firebase restores the saved session asynchronously after a page load, so
+      // a missing currentUser right after load does not mean the session is gone.
+      async function waitForFirebaseUser() {
+        if (auth.currentUser) return auth.currentUser;
+        if (typeof auth.authStateReady !== "function") return null;
+        try {
+          await Promise.race([
+            auth.authStateReady(),
+            new Promise(resolve => window.setTimeout(resolve, 4000))
+          ]);
+        } catch (error) {
+          console.error("TapChat could not restore the Firebase session:", error);
+        }
+        return auth.currentUser;
+      }
+
+      function updateCountdown() {
+        const now = Date.now();
+        const expiryRemaining = Math.max(0, Math.ceil((expiresAt - now) / 1000));
+        const resendRemaining = Math.max(0, Math.ceil((resendAt - now) / 1000));
+        expiryCountdown.textContent = expiresAt ? formatSeconds(expiryRemaining) : "--:--";
+        resendButton.disabled = sending || resendRemaining > 0;
+        resendButton.textContent = resendRemaining > 0
+          ? `Resend OTP in ${formatSeconds(resendRemaining)}`
+          : "Resend OTP";
+
+        if (!expiryRemaining && expiresAt && !expirationShown) {
+          expirationShown = true;
+          showMessage("OTP has expired. Request a new code.", true);
+        }
+      }
+
+      function startCountdown(data) {
+        expiresAt = Number(data.expiresAt) || 0;
+        resendAt = Number(data.resendAt) || 0;
+        expirationShown = false;
+        if (countdownInterval) window.clearInterval(countdownInterval);
+        updateCountdown();
+        countdownInterval = window.setInterval(updateCountdown, 1000);
+      }
+
+      async function requestOtp() {
+        if (sending) return;
+        sending = true;
+        updateCountdown();
+        try {
+          const data = await resendSignupOtp();
+          startCountdown(data);
+          showMessage(data.sent
+            ? "A new verification code has been sent to your email."
+            : "A code was recently sent. Check your email.");
+        } catch (error) {
+          if (error.code === "already_verified") {
+            showMessage("This email is already verified. Sign in instead.", true);
+            return;
+          }
+          if (error.code === "no_request") {
+            window.location.replace("TapChatsignuppage.html");
+            return;
+          }
+          showMessage(error.message || "Failed to send OTP. Please try again.", true);
+        } finally {
+          sending = false;
+          updateCountdown();
+        }
+      }
+
+      otpInput.addEventListener("input", () => {
+        otpInput.value = otpInput.value.replace(/\D/g, "").slice(0, 6);
+      });
+
+      resendButton.addEventListener("click", () => requestOtp());
+
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (verifying) return;
+        if (!form.reportValidity()) {
+          showMessage("Enter the six-digit code from your email.", true);
+          return;
+        }
+
+        verifying = true;
+        verifyButton.disabled = true;
+        verifyButton.dataset.loading = "true";
+        verifyButton.setAttribute("aria-busy", "true");
+        showMessage("Verifying your email...");
+        const startedAt = Date.now();
+        const progressTimer = window.setInterval(() => {
+          const seconds = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+          showMessage(`Verifying your email... still working (${seconds}s)`);
+        }, 5000);
+        try {
+          const result = await verifySignupOtp({ otp: otpInput.value });
+          const verifiedUser = (result && result.user) || {};
+          const firebaseUser = await waitForFirebaseUser();
+
+          // The Firebase account was created before the code was sent; if this
+          // browser no longer has that session, the chat account must be
+          // restored before the profile can be written.
+          if (!firebaseUser) {
+            showMessage(
+              "Your email is verified. Sign in with your password to finish setting up your chat profile.",
+              true
+            );
+            return;
+          }
+
+          // The email is verified at this point, so a Firestore write must never
+          // keep the person stuck on this screen. Wait only briefly for a normal
+          // save; a stalled write is left to chats.html, which repairs a missing
+          // profile when it opens.
+          const profileSave = saveChatProfile({
+            fullName: verifiedUser.fullName,
+            gender: verifiedUser.gender,
+            dateOfBirth: verifiedUser.dateOfBirth,
+            email: verifiedUser.email || email,
+            emailVerified: true
+          }).catch(profileError => {
+            console.error(
+              "TapChat could not save the profile after verification:",
+              profileError.code,
+              profileError.message,
+              profileError
+            );
+          });
+          await Promise.race([
+            profileSave,
+            new Promise(resolve => window.setTimeout(resolve, 3000))
+          ]);
+
+          redirectToChats();
+        } catch (error) {
+          // The server already verified this email (for example when an earlier
+          // reply was lost), so there is nothing left to confirm here.
+          if (error.code === "already_verified" && (await waitForFirebaseUser())) {
+            redirectToChats();
+            return;
+          }
+          showMessage(error.message || "Email verification failed. Please try again.", true);
+        } finally {
+          window.clearInterval(progressTimer);
+          verifying = false;
+          verifyButton.disabled = false;
+          delete verifyButton.dataset.loading;
+          verifyButton.removeAttribute("aria-busy");
+        }
+      });
+
+      if (!email) {
+        window.location.replace("TapChatsignuppage.html");
+      } else {
+        emailAddress.textContent = maskEmail(email);
+        requestOtp();
+      }
+    </script>
+  </body>
+</html>

@@ -105,14 +105,16 @@
     </main>
 
     <script type="module">
-      import { signInWithEmailAndPassword } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-auth.js";
-      import { auth } from "./tapchat-firebase.js";
+      import { queueAuthSuccessAlert } from "./tapchat-auth-feedback.js";
+      import { setPendingEmail, signIn } from "./tapchat-otp-api.js";
+      import { ensureFirebaseAccount } from "./tapchat-account.js";
 
       const togglePassword = document.getElementById("toggle-password");
       const passwordInput = document.getElementById("password");
       const form = document.getElementById("loginform");
       const message = document.getElementById("message");
       const submitButton = form.querySelector('button[type="submit"]');
+      let isSubmitting = false;
 
       togglePassword.addEventListener("click", () => {
         const isPassword = passwordInput.type === "password";
@@ -122,6 +124,7 @@
 
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
+        if (isSubmitting) return;
 
         const email = document.getElementById("username").value.trim();
         const password = passwordInput.value;
@@ -133,20 +136,42 @@
 
         message.classList.remove("error");
         message.textContent = "Signing in...";
+        isSubmitting = true;
         submitButton.disabled = true;
+        submitButton.dataset.loading = "true";
+        submitButton.setAttribute("aria-busy", "true");
 
         try {
-          await signInWithEmailAndPassword(auth, email, password);
-          window.location.assign("chats.html");
+          try {
+            // Firebase owns the chat password, so sign in there first: an account
+            // whose Sheet copy was left with an older password still gets in.
+            await ensureFirebaseAccount({ email, password, mode: "sign-in" });
+          } catch (firebaseError) {
+            if (firebaseError.code !== "account_exists") throw firebaseError;
+
+            // Older accounts only exist in the Sheet: verify that password there
+            // and give the chat account the same one.
+            try {
+              await signIn({ email, password });
+            } catch (error) {
+              // A Sheet account that never used its code still gets in: the chat
+              // pages are gated by the Firebase account below, not the OTP flag.
+              if (error.code !== "not_verified") throw error;
+              setPendingEmail(email);
+            }
+            await ensureFirebaseAccount({ email, password, mode: "sign-in-or-create" });
+          }
+
+          const alertQueued = queueAuthSuccessAlert("login");
+          window.location.assign(alertQueued ? "chats.html" : "chats.html?authSuccess=login");
         } catch (error) {
           console.error("TapChat login failed:", error);
           message.classList.add("error");
-          message.textContent = error.code === "auth/invalid-credential"
-            || error.code === "auth/user-not-found"
-            || error.code === "auth/wrong-password"
-            ? "Email or password is incorrect."
-            : error.message || "Sign in failed. Please try again.";
+          isSubmitting = false;
           submitButton.disabled = false;
+          delete submitButton.dataset.loading;
+          submitButton.removeAttribute("aria-busy");
+          message.textContent = error.message || "We couldn't sign you in. Please try again.";
         }
       });
     </script>

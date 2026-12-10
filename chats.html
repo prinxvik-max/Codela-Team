@@ -187,6 +187,8 @@
       writeBatch
     } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-firestore.js";
     import { auth, db } from "./tapchat-firebase.js";
+    import { saveAccountProfile } from "./tapchat-account.js";
+    import "./tapchat-auth-feedback.js";
 
     const chats = [
       {
@@ -715,6 +717,30 @@
         });
     });
 
+    function renderOwnProfile(profile, user) {
+      const name = (profile && (profile.fullName || profile.displayName))
+        || user.displayName
+        || "Your account";
+      const detail = (profile && profile.email) || user.email || "View and edit profile";
+      const initials = String(name)
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map(part => part[0])
+        .join("") || "TC";
+
+      const accountName = document.querySelector(".sidebar-account-copy strong");
+      if (accountName) accountName.textContent = name;
+      const accountDetail = document.querySelector(".sidebar-account-copy span");
+      if (accountDetail) accountDetail.textContent = detail;
+      const chipName = document.querySelector(".user-chip > span:last-child");
+      if (chipName) chipName.textContent = name;
+      const chipAvatar = document.querySelector(".user-chip .user-avatar");
+      if (chipAvatar) chipAvatar.textContent = initials;
+      const sidebarInitials = document.getElementById("sidebarInitials");
+      if (sidebarInitials) sidebarInitials.textContent = initials;
+    }
+
     onAuthStateChanged(auth, async user => {
       const hadGroupSelected = findChat(activeChatId)?.status === "group";
       currentUser = user;
@@ -730,23 +756,50 @@
       renderGroupMemberPicker();
       renderChatList();
       if (hadGroupSelected) exitCurrentChat();
-      if (!user) return;
+
+      // The chat page is only reachable with a verified TapChat session.
+      if (!user) {
+        window.location.replace("TapChatloginpage.html");
+        return;
+      }
 
       listenForFriends(user.uid);
       listenForGroups(user.uid);
 
+      let profile = null;
       try {
         const snapshot = await getDoc(doc(db, "users", user.uid));
-        if (currentUser?.uid !== user.uid || !snapshot.exists()) return;
-
-        const status = snapshot.data().status;
-        if (typeof status === "string") {
-          ownStatusText.textContent = status;
-          statusInput.value = status;
-        }
+        if (currentUser?.uid !== user.uid) return;
+        profile = snapshot.exists() ? snapshot.data() : null;
       } catch (error) {
-        console.error("Could not load status:", error);
-        showToast("Could not load your status.");
+        // A temporary Firestore failure must never sign the person out.
+        console.error("Could not load the TapChat profile:", error.code, error.message, error);
+        showToast("Could not load your profile. Check Firestore access and refresh.");
+        renderOwnProfile(null, user);
+        return;
+      }
+
+      if (!profile) {
+        // A signed-in account whose document is missing (for example after an
+        // interrupted signup) is repaired once in place, never duplicated.
+        try {
+          await saveAccountProfile({ email: user.email || "" });
+          const repaired = await getDoc(doc(db, "users", user.uid));
+          if (currentUser?.uid !== user.uid) return;
+          profile = repaired.exists() ? repaired.data() : null;
+        } catch (error) {
+          console.error("TapChat could not restore the missing profile:", error.code, error.message, error);
+          showToast("Your profile is missing. Open Settings and save it to finish setup.");
+        }
+      }
+
+      if (currentUser?.uid !== user.uid) return;
+      renderOwnProfile(profile, user);
+
+      const status = profile && profile.status;
+      if (typeof status === "string") {
+        ownStatusText.textContent = status;
+        statusInput.value = status;
       }
     });
 

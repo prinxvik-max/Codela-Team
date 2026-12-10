@@ -379,6 +379,23 @@ body {
   transform: translateY(-1px);
 }
 
+.login-button[data-loading="true"]::before {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  margin-right: 9px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  content: "";
+  vertical-align: -2px;
+  animation: auth-button-spinner 700ms linear infinite;
+}
+
+@keyframes auth-button-spinner {
+  to { transform: rotate(360deg); }
+}
+
 .message {
   min-height: 20px;
   margin-top: 8px;
@@ -463,15 +480,15 @@ body {
   }
 
   .welcome-content h1 {
-    color: white;
+    color: var(--brand);
   }
 
   .welcome-content h3 {
-    color: white;
+    color: var(--brand);
   }
 
   .welcome-content p {
-    color: white;
+    color: var(--muted);
   }
 
 }
